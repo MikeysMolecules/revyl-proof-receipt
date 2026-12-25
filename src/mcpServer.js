@@ -1,4 +1,3 @@
-import readline from "node:readline";
 import { MAX_PAYLOAD_BYTES, readFileSafe, safeJsonParse } from "./security.js";
 import { normalizePolicy, verifyProofReceipt } from "./verifier.js";
 
@@ -190,18 +189,76 @@ export function handleMcpRequest(rawLine, options = {}) {
   return jsonRpcError(id, -32601, `Method not found: ${method}`);
 }
 
+/**
+ * Bounded streaming stdin reader: enforces MAX_PAYLOAD_BYTES BEFORE newline splitting (RPR-06).
+ */
 export function startMcpServer(options = {}) {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    crlfDelay: Infinity
+  const maxBytes = typeof options.maxBytes === "number" ? options.maxBytes : MAX_PAYLOAD_BYTES;
+  const input = options.input || process.stdin;
+  const output = options.output || process.stdout;
+  let chunks = [];
+  let bufferedBytes = 0;
+  let discardingOversized = false;
+
+  const emit = (resp) => {
+    if (resp !== null) {
+      output.write(JSON.stringify(resp) + "\n");
+    }
+  };
+
+  const processLineBuffer = (buf) => {
+    const trimmed = buf.toString("utf8").trim();
+    if (!trimmed) return;
+    emit(handleMcpRequest(trimmed, options));
+  };
+
+  input.on("data", (chunk) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nlIdx = chunk.indexOf(0x0a, offset);
+      if (discardingOversized) {
+        if (nlIdx === -1) return;
+        discardingOversized = false;
+        offset = nlIdx + 1;
+        continue;
+      }
+
+      if (nlIdx === -1) {
+        const slice = offset === 0 ? chunk : chunk.subarray(offset);
+        if (bufferedBytes + slice.length > maxBytes) {
+          chunks = [];
+          bufferedBytes = 0;
+          discardingOversized = true;
+          emit(jsonRpcError(null, -32700, `Payload exceeds maximum size of ${maxBytes} bytes`));
+          return;
+        }
+        chunks.push(slice);
+        bufferedBytes += slice.length;
+        return;
+      }
+
+      const part = chunk.subarray(offset, nlIdx);
+      if (bufferedBytes + part.length > maxBytes) {
+        chunks = [];
+        bufferedBytes = 0;
+        emit(jsonRpcError(null, -32700, `Payload exceeds maximum size of ${maxBytes} bytes`));
+      } else {
+        chunks.push(part);
+        const fullLine = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes + part.length);
+        chunks = [];
+        bufferedBytes = 0;
+        processLineBuffer(fullLine);
+      }
+      offset = nlIdx + 1;
+    }
   });
 
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    const response = handleMcpRequest(trimmed, options);
-    if (response !== null) {
-      process.stdout.write(JSON.stringify(response) + "\n");
+  input.on("end", () => {
+    if (!discardingOversized && bufferedBytes > 0) {
+      const fullLine = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, bufferedBytes);
+      chunks = [];
+      bufferedBytes = 0;
+      processLineBuffer(fullLine);
     }
   });
 }

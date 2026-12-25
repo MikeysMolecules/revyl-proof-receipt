@@ -177,11 +177,42 @@ export function verifyProofReceipt(input, rawPolicy = {}) {
   const failures = [];
   const missingEvidenceChecklist = [];
 
+  // RPR-05: Fail closed on malformed targets/platforms entries
+  if (Array.isArray(receipt.malformedTargets) && receipt.malformedTargets.length > 0) {
+    for (const mt of receipt.malformedTargets) {
+      failures.push({
+        code: "TARGET_MALFORMED",
+        target: `target[${mt.index}]`,
+        message: mt.reason
+      });
+      missingEvidenceChecklist.push(`[target[${mt.index}]] Fix malformed target entry so every platform target is a structured object.`);
+    }
+  }
+
+  // RPR-02: Fail closed on conflicting verdicts
+  if (receipt.verdictConflict) {
+    failures.push({
+      code: "VERDICT_CONFLICT",
+      target: "summary",
+      message: `Conflicting verdict/status values detected (${receipt.verdictCandidates.join(", ")}); failing closed.`
+    });
+    missingEvidenceChecklist.push("[summary] Provide a single unambiguous Revyl Proof of Changes verdict.");
+  }
+
+  // RPR-03: Fail closed on conflicting confidence lines
+  if (receipt.confidenceConflict) {
+    failures.push({
+      code: "CONFIDENCE_CONFLICT",
+      target: "summary",
+      message: `Conflicting verification confidence scores detected (${receipt.confidenceCandidates.join(", ")}); using lowest (${receipt.confidence}/5) and failing closed.`
+    });
+    missingEvidenceChecklist.push("[summary] Provide a single unambiguous verification confidence score.");
+  }
+
   if (receipt.targets.length > 0) {
     for (const t of receipt.targets) {
       evaluateUnit(t, t.platform, policy, failures, missingEvidenceChecklist);
     }
-    // Also check top-level verdict if explicitly blocking
     if (receipt.verdict) {
       const topCheck = isVerdictAllowed(receipt.verdict, policy);
       if (!topCheck.allowed && !failures.some((f) => f.code === "VERDICT_BLOCKED")) {
@@ -193,11 +224,19 @@ export function verifyProofReceipt(input, rawPolicy = {}) {
         missingEvidenceChecklist.push(`[summary] Overall proof verdict must be 'Ready' (currently: ${receipt.verdict}).`);
       }
     }
-  } else {
+  } else if (!receipt.malformedTargets || receipt.malformedTargets.length === 0) {
     evaluateUnit(receipt, "default", policy, failures, missingEvidenceChecklist);
   }
 
-  if (policy.expectedSha) {
+  // RPR-04: Fail closed on ambiguous commit SHAs
+  if (receipt.commitShaAmbiguous) {
+    failures.push({
+      code: "COMMIT_SHA_AMBIGUOUS",
+      target: "commit",
+      message: `Multiple distinct commit SHAs found (${receipt.commitShaCandidates.join(", ")}); cannot unambiguously verify commit.`
+    });
+    missingEvidenceChecklist.push("[commit] Include a single unambiguous head commit SHA in the proof receipt.");
+  } else if (policy.expectedSha) {
     if (!receipt.commitSha) {
       failures.push({
         code: "COMMIT_SHA_MISSING",

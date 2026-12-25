@@ -1,14 +1,19 @@
 import { MAX_PAYLOAD_BYTES, assertWithinSizeCap, safeJsonParse } from "./security.js";
 
+const PLACEHOLDER_REFS = new Set([
+  "n/a", "na", "none", "null", "undefined", "tbd", "todo", "-", "--",
+  "pending", "unknown", "missing", "empty", "false", "0"
+]);
+
 /**
  * Parse confidence into a normalized 0..5 numeric score, or null if invalid/missing.
- * Supports: 5, "5/5", "3 / 5", 0.8 (0 < n <= 1 ratio -> n * 5), "80%".
+ * RPR-01: Scale ratio confidence ONLY when 0 < raw < 1 (never scale numeric 1 / "1" / "1.0" to 5/5).
  */
 export function parseConfidence(raw) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === "number") {
     if (!Number.isFinite(raw)) return null;
-    if (raw > 0 && raw <= 1) return Number((raw * 5).toFixed(2));
+    if (raw > 0 && raw < 1) return Number((raw * 5).toFixed(2));
     if (raw >= 0 && raw <= 5) return Number(raw.toFixed(2));
     return null;
   }
@@ -38,11 +43,15 @@ export function parseConfidence(raw) {
   return null;
 }
 
+/**
+ * RPR-10: Reject placeholder evidence strings ("n/a", "none", "null", "tbd", etc.) and unsafe schemes.
+ */
 function normalizeArtifactRef(val) {
   if (typeof val !== "string") return null;
   const s = val.trim();
   if (!s || s.length > 2048) return null;
   const lower = s.toLowerCase();
+  if (PLACEHOLDER_REFS.has(lower)) return null;
   if (lower.startsWith("javascript:") || lower.startsWith("data:")) return null;
   return s;
 }
@@ -90,27 +99,43 @@ function normalizeJsonReceipt(obj) {
 
   const screenshots = extractScreenshots(obj);
 
-  const rawTargets = Array.isArray(obj.targets) ? obj.targets :
-    Array.isArray(obj.platforms) ? obj.platforms : null;
+  // RPR-05: Never silently drop malformed target entries; record them so verifier fails closed.
+  const malformedTargets = [];
+  const targets = [];
+  const hasTargetsField = obj.targets !== undefined && obj.targets !== null;
+  const hasPlatformsField = obj.platforms !== undefined && obj.platforms !== null;
+  const rawTargets = hasTargetsField ? obj.targets : (hasPlatformsField ? obj.platforms : null);
 
-  const targets = rawTargets
-    ? rawTargets
-        .filter((t) => t && typeof t === "object")
-        .map((t, idx) => ({
+  if (rawTargets !== null) {
+    if (!Array.isArray(rawTargets)) {
+      malformedTargets.push({ index: 0, reason: "targets/platforms field must be an array of objects" });
+    } else {
+      for (let idx = 0; idx < rawTargets.length; idx++) {
+        const t = rawTargets[idx];
+        if (!t || typeof t !== "object" || Array.isArray(t)) {
+          malformedTargets.push({ index: idx, reason: `Target entry at index ${idx} is not an object` });
+          continue;
+        }
+        targets.push({
           platform: typeof t.platform === "string" ? t.platform : (typeof t.target === "string" ? t.target : `target-${idx + 1}`),
           verdict: typeof t.verdict === "string" ? t.verdict.trim() : (typeof t.status === "string" ? t.status.trim() : null),
           confidence: parseConfidence(t.confidence ?? t.verification_confidence ?? t.verificationConfidence),
           replay: normalizeArtifactRef(t.replay || t.replay_url || t.recording_url || t.session_url || "") || replay,
           logs: normalizeArtifactRef(t.logs || t.logs_url || t.proof_logs_url || "") || logs,
           screenshots: extractScreenshots(t).length > 0 ? extractScreenshots(t) : screenshots
-        }))
-    : [];
+        });
+      }
+    }
+  }
 
-  const topVerdict =
-    typeof obj.verdict === "string" ? obj.verdict.trim() :
-    typeof obj.status === "string" ? obj.status.trim() :
-    typeof obj.coverage === "string" ? obj.coverage.trim() :
-    null;
+  // RPR-02: Prefer explicit verdict over status/coverage; detect conflicting values.
+  const verdictCandidates = [];
+  if (typeof obj.verdict === "string" && obj.verdict.trim()) verdictCandidates.push(obj.verdict.trim());
+  if (typeof obj.status === "string" && obj.status.trim()) verdictCandidates.push(obj.status.trim());
+  if (typeof obj.coverage === "string" && obj.coverage.trim()) verdictCandidates.push(obj.coverage.trim());
+  const distinctVerdicts = new Set(verdictCandidates.map((v) => v.toLowerCase()));
+  const verdictConflict = distinctVerdicts.size > 1;
+  const topVerdict = verdictCandidates.length > 0 ? verdictCandidates[0] : null;
 
   const topConfidence = parseConfidence(
     obj.confidence ?? obj.verification_confidence ?? obj.verificationConfidence ?? obj.score
@@ -119,23 +144,33 @@ function normalizeJsonReceipt(obj) {
   return {
     format: "json",
     verdict: topVerdict,
+    verdictConflict,
+    verdictCandidates,
     confidence: topConfidence,
+    confidenceConflict: false,
+    confidenceCandidates: topConfidence === null ? [] : [topConfidence],
     commitSha: commitSha || null,
+    commitShaAmbiguous: false,
+    commitShaCandidates: commitSha ? [commitSha] : [],
     replay,
     logs,
     screenshots,
-    targets
+    targets,
+    malformedTargets
   };
 }
 
 /**
  * Strictly linear O(n) parser for saved Revyl Proof of Changes Markdown PR comments.
+ * Hardened for RPR-02 (verdict > status + conflict detection), RPR-03 (multi-confidence lowest/conflict),
+ * RPR-04 (multi-SHA ambiguity), and RPR-10 (placeholder rejection).
  */
 function parseMarkdownReceipt(text) {
   const lines = text.split(/\r?\n/);
-  let verdict = null;
-  let confidence = null;
-  let commitSha = null;
+  const explicitVerdicts = [];
+  const statusVerdicts = [];
+  const confidenceScores = [];
+  const commitShas = new Set();
   let replay = null;
   let logs = null;
   const screenshots = [];
@@ -145,42 +180,52 @@ function parseMarkdownReceipt(text) {
     if (!line) continue;
     const lower = line.toLowerCase();
 
-    // Verdict line: e.g. "Verdict: Ready" or "**Verdict:** Partial coverage"
-    if (!verdict && (lower.includes("verdict:") || lower.includes("verdict**:") || lower.includes("status:"))) {
+    // RPR-02: Separate explicit verdict labels from generic status labels
+    if (lower.includes("verdict:") || lower.includes("verdict**:")) {
       const colonIdx = line.indexOf(":");
       if (colonIdx !== -1) {
         const val = line.slice(colonIdx + 1).replace(/\*/g, "").replace(/`/g, "").trim();
-        if (val) verdict = val;
+        if (val) explicitVerdicts.push(val);
+      }
+    } else if (lower.includes("status:") || lower.includes("status**:")) {
+      const colonIdx = line.indexOf(":");
+      if (colonIdx !== -1) {
+        const val = line.slice(colonIdx + 1).replace(/\*/g, "").replace(/`/g, "").trim();
+        if (val) statusVerdicts.push(val);
       }
     }
 
-    // Verification confidence: e.g. "Verification confidence: 5/5" or "Confidence: 2/5"
-    if (confidence === null && lower.includes("confidence")) {
+    // RPR-03: Collect EVERY confidence line (bounded 120-char window -> strictly O(n) linear)
+    if (lower.includes("confidence")) {
       const cIdx = lower.indexOf("confidence");
       const windowStr = line.slice(cIdx, cIdx + 120);
       const m = /(\d{1,3}(?:\.\d{1,2})?\s{0,4}\/\s{0,4}\d{1,3}|\d{1,3}(?:\.\d{1,2})?%|0\.\d{1,4})/.exec(windowStr);
       if (m) {
-        confidence = parseConfidence(m[1]);
+        const parsedConf = parseConfidence(m[1]);
+        if (parsedConf !== null) {
+          confidenceScores.push(parsedConf);
+        }
       }
     }
 
-    // Commit SHA: e.g. "Commit: a1b2c3d4" or "head_sha: ..."
-    if (!commitSha && (lower.includes("commit") || lower.includes("head_sha") || lower.includes("sha:"))) {
-      const shaMatch = /\b([0-9a-fA-F]{7,40})\b/.exec(line);
-      if (shaMatch) {
-        commitSha = shaMatch[1].toLowerCase();
+    // RPR-04: Collect ALL distinct 7-40 hex SHA tokens across commit/sha lines (bounded 512-char slice)
+    if (lower.includes("commit") || lower.includes("head_sha") || lower.includes("sha:")) {
+      const shaSlice = line.slice(0, 512);
+      const matches = shaSlice.matchAll(/\b([0-9a-fA-F]{7,40})\b/g);
+      for (const m of matches) {
+        commitShas.add(m[1].toLowerCase());
       }
     }
 
     // Replay / recording link
     if (!replay && (lower.includes("replay") || lower.includes("recording") || lower.includes("open preview") || lower.includes("session recording"))) {
-      const urlMatch = /https?:\/\/[^\s)"'>]+/.exec(line);
+      const urlMatch = /https?:\/\/[^\s)"'>]{1,2048}/.exec(line);
       if (urlMatch) replay = normalizeArtifactRef(urlMatch[0]);
     }
 
     // Proof logs link
     if (!logs && (lower.includes("proof logs") || lower.includes("view logs") || lower.includes("run logs") || lower.includes("logs:"))) {
-      const urlMatch = /https?:\/\/[^\s)"'>]+/.exec(line);
+      const urlMatch = /https?:\/\/[^\s)"'>]{1,2048}/.exec(line);
       if (urlMatch) logs = normalizeArtifactRef(urlMatch[0]);
     }
 
@@ -201,24 +246,45 @@ function parseMarkdownReceipt(text) {
     }
   }
 
+  // RPR-02 verdict resolution: prefer explicit verdict; flag conflict if multiple verdicts disagree
+  const chosenPool = explicitVerdicts.length > 0 ? explicitVerdicts : statusVerdicts;
+  const allVerdictCandidates = [...explicitVerdicts, ...statusVerdicts];
+  const distinctExplicit = new Set(explicitVerdicts.map((v) => v.toLowerCase()));
+  const distinctAll = new Set(allVerdictCandidates.map((v) => v.toLowerCase()));
+  const verdict = chosenPool.length > 0 ? chosenPool[0] : null;
+  const verdictConflict = distinctExplicit.size > 1 || (explicitVerdicts.length > 0 && statusVerdicts.length > 0 && distinctAll.size > 1);
+
+  // RPR-03 confidence resolution: take lowest score across all lines and flag disagreement
+  const distinctConf = new Set(confidenceScores);
+  const confidence = confidenceScores.length > 0 ? Math.min(...confidenceScores) : null;
+  const confidenceConflict = distinctConf.size > 1;
+
+  // RPR-04 commit SHA ambiguity resolution
+  const shaList = [...commitShas];
+  const commitShaAmbiguous = shaList.length > 1;
+  const commitSha = shaList.length === 1 ? shaList[0] : null;
+
   return {
     format: "markdown",
     verdict,
+    verdictConflict,
+    verdictCandidates: allVerdictCandidates,
     confidence,
+    confidenceConflict,
+    confidenceCandidates: confidenceScores,
     commitSha,
+    commitShaAmbiguous,
+    commitShaCandidates: shaList,
     replay,
     logs,
     screenshots,
-    targets: []
+    targets: [],
+    malformedTargets: []
   };
 }
 
-/**
- * Parse either a receipt object, a JSON string, or a Markdown receipt string.
- */
 export function parseReceipt(input) {
   if (input && typeof input === "object" && !Array.isArray(input)) {
-    // Re-serialize and parse via safeJsonParse to enforce depth, size, and forbidden keys
     const raw = JSON.stringify(input);
     const clean = safeJsonParse(raw);
     return normalizeJsonReceipt(clean);
