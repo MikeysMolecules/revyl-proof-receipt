@@ -1,0 +1,27 @@
+{
+  "name": "revyl-proof-receipt",
+  "version": "1.0.0",
+  "description": "Fail-closed offline CLI and local read-only MCP server that verifies Revyl Proof of Changes receipts before merging or marking PR work done.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "revyl-proof-receipt": "./bin/revyl-proof-receipt.js",
+    "revyl-proof-receipt-mcp": "./bin/revyl-proof-receipt-mcp.js"
+  },
+  "scripts": {
+    "test": "node --test test/receipt.test.js test/adversarial.test.js",
+    "test:unit": "node --test test/receipt.test.js",
+    "test:adversarial": "node --test test/adversarial.test.js"
+  },
+  "keywords": [
+    "revyl",
+    "proof-of-changes",
+    "mcp",
+    "ci-gate",
+    "ai-agents",
+    "verification"
+  ]
+}
