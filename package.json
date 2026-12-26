@@ -12,7 +12,7 @@
     "revyl-proof-receipt-mcp": "./bin/revyl-proof-receipt-mcp.js"
   },
   "scripts": {
-    "test": "node --test test/receipt.test.js test/adversarial.test.js test/layer2v2.test.js",
+    "test": "node --test test/receipt.test.js test/adversarial.test.js test/layer2v2.test.js test/layer2v3.test.js",
     "test:unit": "node --test test/receipt.test.js",
     "test:adversarial": "node --test test/adversarial.test.js"
   },

@@ -108,19 +108,77 @@ function collectConfidenceAliases(obj, keys) {
   return { confidence, conflict, candidates: numeric };
 }
 
+const COMMIT_SHA_ALIASES = ["commitSha", "commit_sha", "head_sha", "headSha", "git_sha", "commit"];
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
+
+/** Two SHA strings name the same commit when equal (trimmed, case-insensitive) or one hex SHA is a prefix of the other. */
+function sameCommitSha(a, b) {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (x === y) return true;
+  if (!HEX_SHA_RE.test(x) || !HEX_SHA_RE.test(y)) return false;
+  return x.length < y.length ? y.startsWith(x) : x.startsWith(y);
+}
+
+/**
+ * NEW-07: read every present commit SHA alias (top level, plus the nested evidence/artifacts objects and each targets/platforms entry).
+ * If any two present non-empty string values disagree, flag the commit as ambiguous so the verifier
+ * fails closed with COMMIT_SHA_AMBIGUOUS. A present alias that is not a string (or is blank) counts
+ * as a disagreement when another alias carries a value.
+ */
+function collectCommitShaAliases(obj) {
+  const sources = [obj];
+  for (const nestKey of ["evidence", "artifacts"]) {
+    const nested = Object.prototype.hasOwnProperty.call(obj, nestKey) ? obj[nestKey] : null;
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) sources.push(nested);
+  }
+  // Per-target commit aliases (targets and platforms lists) join the same comparison.
+  for (const listKey of ["targets", "platforms"]) {
+    const list = Object.prototype.hasOwnProperty.call(obj, listKey) ? obj[listKey] : null;
+    if (!Array.isArray(list)) continue;
+    for (const t of list) {
+      if (t && typeof t === "object" && !Array.isArray(t)) sources.push(t);
+    }
+  }
+  const candidates = [];
+  let sawUnusable = false;
+  for (const src of sources) {
+    for (const key of COMMIT_SHA_ALIASES) {
+      if (!Object.prototype.hasOwnProperty.call(src, key) || src[key] === undefined) continue;
+      const val = src[key];
+      if (typeof val === "string" && val.trim()) {
+        candidates.push(val.trim());
+      } else {
+        sawUnusable = true;
+      }
+    }
+  }
+  let ambiguous = sawUnusable && candidates.length > 0;
+  outer: for (let i = 0; i < candidates.length; i++) {
+    for (let j = i + 1; j < candidates.length; j++) {
+      if (!sameCommitSha(candidates[i], candidates[j])) {
+        ambiguous = true;
+        break outer;
+      }
+    }
+  }
+  // Report the longest agreeing value so a short prefix never hides the full SHA.
+  let commitSha = null;
+  if (!ambiguous && candidates.length > 0) {
+    commitSha = candidates[0];
+    for (const c of candidates) if (c.length > commitSha.length) commitSha = c;
+  }
+  return { commitSha, ambiguous, candidates };
+}
+
 function normalizeJsonReceipt(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     throw new Error("Receipt JSON must be an object");
   }
 
-  const commitSha =
-    typeof obj.commitSha === "string" ? obj.commitSha.trim() :
-    typeof obj.commit_sha === "string" ? obj.commit_sha.trim() :
-    typeof obj.head_sha === "string" ? obj.head_sha.trim() :
-    typeof obj.headSha === "string" ? obj.headSha.trim() :
-    typeof obj.git_sha === "string" ? obj.git_sha.trim() :
-    typeof obj.commit === "string" ? obj.commit.trim() :
-    null;
+  // NEW-07: collect EVERY present commit SHA alias; disagreeing aliases fail closed as ambiguous.
+  const commitInfo = collectCommitShaAliases(obj);
+  const commitSha = commitInfo.commitSha;
 
   const replay = normalizeArtifactRef(
     obj.replay || obj.replay_url || obj.replayUrl || obj.recording_url || obj.recordingUrl ||
@@ -198,8 +256,8 @@ function normalizeJsonReceipt(obj) {
     confidenceConflict: topConf.conflict,
     confidenceCandidates: topConf.candidates,
     commitSha: commitSha || null,
-    commitShaAmbiguous: false,
-    commitShaCandidates: commitSha ? [commitSha] : [],
+    commitShaAmbiguous: commitInfo.ambiguous,
+    commitShaCandidates: commitInfo.candidates,
     replay,
     logs,
     screenshots,
