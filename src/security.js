@@ -108,14 +108,38 @@ export function resolveSafePath(rootDir, targetPath) {
   return canonicalTarget;
 }
 
+// RPR-09: C0 except tab/newline, DEL, C1, bidi controls, zero-width chars, and line/paragraph separators.
+const DISPLAY_UNSAFE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/g;
+
+export function sanitizeForDisplay(text) {
+  return String(text).replace(DISPLAY_UNSAFE_RE, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 export function readFileSafe(rootDir, targetPath) {
   const safePath = resolveSafePath(rootDir, targetPath);
-  const st = fs.lstatSync(safePath);
-  if (!st.isFile()) {
+  const lst = fs.lstatSync(safePath);
+  if (lst.isSymbolicLink()) {
+    throw new Error("Symlink path rejected");
+  }
+  if (!lst.isFile()) {
     throw new Error("Target path must be a regular file");
   }
-  if (st.size > MAX_PAYLOAD_BYTES) {
-    throw new Error(`File exceeds maximum size of ${MAX_PAYLOAD_BYTES} bytes`);
+  const noFollow = fs.constants.O_NOFOLLOW || 0;
+  const fd = fs.openSync(safePath, fs.constants.O_RDONLY | noFollow);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error("Target path must be a regular file");
+    }
+    // RPR-07: a hard link can point at a receipt outside the workspace root.
+    if (st.nlink > 1) {
+      throw new Error("Hard link rejected");
+    }
+    if (st.size > MAX_PAYLOAD_BYTES) {
+      throw new Error(`File exceeds maximum size of ${MAX_PAYLOAD_BYTES} bytes`);
+    }
+    return { safePath, content: fs.readFileSync(fd, "utf8") };
+  } finally {
+    fs.closeSync(fd);
   }
-  return { safePath, content: fs.readFileSync(safePath, "utf8") };
 }

@@ -212,6 +212,15 @@ export function verifyProofReceipt(input, rawPolicy = {}) {
   if (receipt.targets.length > 0) {
     for (const t of receipt.targets) {
       evaluateUnit(t, t.platform, policy, failures, missingEvidenceChecklist);
+      // NEW-02: disagreeing confidence aliases on a target fail closed.
+      if (t.confidenceConflict) {
+        failures.push({
+          code: "CONFIDENCE_CONFLICT",
+          target: t.platform,
+          message: `Conflicting verification confidence scores detected (${(t.confidenceCandidates || []).join(", ")}); using lowest (${t.confidence}/5) and failing closed.`
+        });
+        missingEvidenceChecklist.push(`[${t.platform}] Provide a single unambiguous verification confidence score.`);
+      }
     }
     if (receipt.verdict) {
       const topCheck = isVerdictAllowed(receipt.verdict, policy);

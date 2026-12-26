@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readFileSafe } from "./security.js";
+import { readFileSafe, sanitizeForDisplay } from "./security.js";
 import { verifyProofReceipt } from "./verifier.js";
 
 const VERSION = "1.0.0";
@@ -69,7 +69,7 @@ export function runCli(argv = process.argv.slice(2)) {
     if (arg === "--expected-sha") {
       const next = argv[++i];
       if (!next) {
-        console.error("Missing value for --expected-sha");
+        process.stderr.write("Missing value for --expected-sha\n");
         return 1;
       }
       policy.expectedSha = next;
@@ -79,7 +79,7 @@ export function runCli(argv = process.argv.slice(2)) {
       const next = argv[++i];
       const num = Number(next);
       if (!next || !Number.isFinite(num)) {
-        console.error("Invalid value for --min-confidence");
+        process.stderr.write("Invalid value for --min-confidence\n");
         return 1;
       }
       policy.minConfidence = num;
@@ -89,7 +89,7 @@ export function runCli(argv = process.argv.slice(2)) {
       continue;
     }
     if (arg.startsWith("-")) {
-      console.error(`Unknown option: ${arg}`);
+      process.stderr.write(sanitizeForDisplay(`Unknown option: ${arg}`) + "\n");
       return 1;
     }
     fileArg = arg;
@@ -105,17 +105,17 @@ export function runCli(argv = process.argv.slice(2)) {
     const { content } = readFileSafe(path.dirname(absTarget), path.basename(absTarget));
     const result = verifyProofReceipt(content, policy);
     if (jsonMode) {
-      console.log(JSON.stringify(result, null, 2));
+      process.stdout.write(sanitizeForDisplay(JSON.stringify(result, null, 2)) + "\n");
     } else {
-      console.log(formatReviewCard(result));
+      process.stdout.write(sanitizeForDisplay(formatReviewCard(result)) + "\n");
     }
     return result.exitCode;
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Verification failed";
     if (jsonMode) {
-      console.log(JSON.stringify({ verdict: "BLOCKED", ok: false, error: msg }));
+      process.stdout.write(sanitizeForDisplay(JSON.stringify({ verdict: "BLOCKED", ok: false, error: msg })) + "\n");
     } else {
-      console.error(`Error: ${msg}`);
+      process.stderr.write(sanitizeForDisplay(`Error: ${msg}`) + "\n");
     }
     return 1;
   }

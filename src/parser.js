@@ -72,6 +72,42 @@ function extractScreenshots(obj) {
   return out;
 }
 
+
+/** NEW-06: iterative minimum so a huge confidence list cannot overflow the call stack. */
+function minScore(scores) {
+  let min = scores[0];
+  for (let i = 1; i < scores.length; i++) {
+    if (scores[i] < min) min = scores[i];
+  }
+  return min;
+}
+
+/**
+ * NEW-02: read every present confidence alias. If parsed values disagree, flag a conflict
+ * and keep the lowest parsed score. A present alias that does not parse counts as a disagreement.
+ */
+function collectConfidenceAliases(obj, keys) {
+  const candidates = [];
+  let sawInvalid = false;
+  let sawValid = false;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) continue;
+    const parsed = parseConfidence(obj[key]);
+    if (parsed === null) {
+      sawInvalid = true;
+      candidates.push(null);
+    } else {
+      sawValid = true;
+      candidates.push(parsed);
+    }
+  }
+  const numeric = candidates.filter((v) => v !== null);
+  const distinct = new Set(numeric);
+  const conflict = distinct.size > 1 || (sawInvalid && sawValid) || (sawInvalid && candidates.length > 1 && !sawValid);
+  const confidence = numeric.length > 0 ? minScore(numeric) : null;
+  return { confidence, conflict, candidates: numeric };
+}
+
 function normalizeJsonReceipt(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
     throw new Error("Receipt JSON must be an object");
@@ -116,10 +152,23 @@ function normalizeJsonReceipt(obj) {
           malformedTargets.push({ index: idx, reason: `Target entry at index ${idx} is not an object` });
           continue;
         }
+        // NEW-03: per-target verdict and status must not disagree.
+        const tVerdict = typeof t.verdict === "string" ? t.verdict.trim() : null;
+        const tStatus = typeof t.status === "string" ? t.status.trim() : null;
+        if (tVerdict && tStatus && tVerdict.toLowerCase() !== tStatus.toLowerCase()) {
+          malformedTargets.push({
+            index: idx,
+            reason: `Target verdict '${tVerdict}' conflicts with status '${tStatus}'`
+          });
+        }
+        // NEW-02: parse every present confidence alias on the target.
+        const tConf = collectConfidenceAliases(t, ["confidence", "verification_confidence", "verificationConfidence", "score"]);
         targets.push({
           platform: typeof t.platform === "string" ? t.platform : (typeof t.target === "string" ? t.target : `target-${idx + 1}`),
-          verdict: typeof t.verdict === "string" ? t.verdict.trim() : (typeof t.status === "string" ? t.status.trim() : null),
-          confidence: parseConfidence(t.confidence ?? t.verification_confidence ?? t.verificationConfidence),
+          verdict: tVerdict !== null && tVerdict !== "" ? tVerdict : (tStatus !== null && tStatus !== "" ? tStatus : null),
+          confidence: tConf.confidence,
+          confidenceConflict: tConf.conflict,
+          confidenceCandidates: tConf.candidates,
           replay: normalizeArtifactRef(t.replay || t.replay_url || t.recording_url || t.session_url || "") || replay,
           logs: normalizeArtifactRef(t.logs || t.logs_url || t.proof_logs_url || "") || logs,
           screenshots: extractScreenshots(t).length > 0 ? extractScreenshots(t) : screenshots
@@ -137,18 +186,17 @@ function normalizeJsonReceipt(obj) {
   const verdictConflict = distinctVerdicts.size > 1;
   const topVerdict = verdictCandidates.length > 0 ? verdictCandidates[0] : null;
 
-  const topConfidence = parseConfidence(
-    obj.confidence ?? obj.verification_confidence ?? obj.verificationConfidence ?? obj.score
-  );
+  // NEW-02: parse every present confidence alias; disagreement fails closed on the lowest.
+  const topConf = collectConfidenceAliases(obj, ["confidence", "verification_confidence", "verificationConfidence", "score"]);
 
   return {
     format: "json",
     verdict: topVerdict,
     verdictConflict,
     verdictCandidates,
-    confidence: topConfidence,
-    confidenceConflict: false,
-    confidenceCandidates: topConfidence === null ? [] : [topConfidence],
+    confidence: topConf.confidence,
+    confidenceConflict: topConf.conflict,
+    confidenceCandidates: topConf.candidates,
     commitSha: commitSha || null,
     commitShaAmbiguous: false,
     commitShaCandidates: commitSha ? [commitSha] : [],
@@ -252,11 +300,12 @@ function parseMarkdownReceipt(text) {
   const distinctExplicit = new Set(explicitVerdicts.map((v) => v.toLowerCase()));
   const distinctAll = new Set(allVerdictCandidates.map((v) => v.toLowerCase()));
   const verdict = chosenPool.length > 0 ? chosenPool[0] : null;
-  const verdictConflict = distinctExplicit.size > 1 || (explicitVerdicts.length > 0 && statusVerdicts.length > 0 && distinctAll.size > 1);
+  // NEW-01: any disagreement among verdict/status candidates is a conflict, including status-only receipts.
+  const verdictConflict = distinctAll.size > 1;
 
   // RPR-03 confidence resolution: take lowest score across all lines and flag disagreement
   const distinctConf = new Set(confidenceScores);
-  const confidence = confidenceScores.length > 0 ? Math.min(...confidenceScores) : null;
+  const confidence = confidenceScores.length > 0 ? minScore(confidenceScores) : null;
   const confidenceConflict = distinctConf.size > 1;
 
   // RPR-04 commit SHA ambiguity resolution

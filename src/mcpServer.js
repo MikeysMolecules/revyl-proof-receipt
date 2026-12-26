@@ -1,4 +1,4 @@
-import { MAX_PAYLOAD_BYTES, readFileSafe, safeJsonParse } from "./security.js";
+import { MAX_PAYLOAD_BYTES, readFileSafe, safeJsonParse, sanitizeForDisplay } from "./security.js";
 import { normalizePolicy, verifyProofReceipt } from "./verifier.js";
 
 const SERVER_INFO = {
@@ -200,9 +200,17 @@ export function startMcpServer(options = {}) {
   let bufferedBytes = 0;
   let discardingOversized = false;
 
+  // NEW-05: a closed stdout pipe must not crash the MCP server with an unhandled EPIPE.
+  output.on("error", (err) => {
+    if (err && err.code === "EPIPE") {
+      // The reader is gone, so stop quietly instead of spinning on stdin.
+      process.exit(0);
+    }
+  });
+
   const emit = (resp) => {
     if (resp !== null) {
-      output.write(JSON.stringify(resp) + "\n");
+      output.write(sanitizeForDisplay(JSON.stringify(resp)) + "\n");
     }
   };
 
